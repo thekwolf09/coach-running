@@ -24,7 +24,7 @@ from zoneinfo import ZoneInfo
 from requests.auth import HTTPBasicAuth
 from google import genai
 from google.genai import types
-from telegram import Update
+from telegram import BotCommand, Update
 from telegram.constants import ChatAction
 from telegram.error import Conflict
 from telegram.ext import ApplicationBuilder, CallbackQueryHandler, CommandHandler, ContextTypes, MessageHandler, filters
@@ -304,85 +304,137 @@ def weather_tips(rows):
     return tips
 
 
-def fetch_weather(city_name: str = ""):
-    city = (city_name or "").strip() or DEFAULT_CITY
-    cached = _WEATHER_CACHE.get(city)
+_COUNTRY_CODES = {
+    "australia": "AU", "australie": "AU", "au": "AU",
+    "france": "FR", "fr": "FR",
+    "new zealand": "NZ", "nouvelle-zelande": "NZ", "nouvelle-zélande": "NZ", "nz": "NZ",
+    "united kingdom": "GB", "royaume-uni": "GB", "uk": "GB", "gb": "GB",
+    "united states": "US", "usa": "US", "us": "US",
+    "canada": "CA", "ca": "CA",
+    "spain": "ES", "espagne": "ES", "es": "ES",
+    "italy": "IT", "italie": "IT", "it": "IT",
+    "germany": "DE", "allemagne": "DE", "de": "DE",
+    "switzerland": "CH", "suisse": "CH", "ch": "CH",
+    "belgium": "BE", "belgique": "BE", "be": "BE",
+}
+
+
+def _country_code(raw: str) -> str:
+    s = (raw or "").strip().lower()
+    if not s:
+        return ""
+    if s in _COUNTRY_CODES:
+        return _COUNTRY_CODES[s]
+    return s.upper() if len(s) == 2 and s.isalpha() else ""
+
+
+def _parse_city_country(city_name: str, default_cc: str = ""):
+    raw = (city_name or "").strip()
+    if "," in raw:
+        head, tail = [p.strip() for p in raw.rsplit(",", 1)]
+        cc = _country_code(tail)
+        if head and cc:
+            return head, cc
+    return raw, _country_code(default_cc)
+
+
+def fetch_weather(city_name: str = "", country_code: str = "", coords=None):
+    lat = lon = label = tz_geo = cc_found = None
+    if coords is not None:
+        lat, lon = float(coords[0]), float(coords[1])
+        label = (coords[2] if len(coords) > 2 and coords[2] else None) or f"Position GPS ({lat:.2f}, {lon:.2f})"
+        cache_key = f"gps|{lat:.2f},{lon:.2f}"
+    else:
+        city, cc = _parse_city_country((city_name or "").strip() or DEFAULT_CITY, country_code)
+        cache_key = f"{city.lower()}|{cc}"
+    cached = _WEATHER_CACHE.get(cache_key)
     if cached and time.time() - cached[0] < WEATHER_TTL:
         return cached[1]
     try:
-        geo = requests.get(
-            "https://geocoding-api.open-meteo.com/v1/search",
-            params={"name": city, "count": 1, "language": "fr", "format": "json"},
-            timeout=6,
-        )
-        results = geo.json().get("results") if geo.status_code == 200 else None
-        if results:
-            g = results[0]
-            w = requests.get(
-                "https://api.open-meteo.com/v1/forecast",
-                params={
-                    "latitude": g["latitude"],
-                    "longitude": g["longitude"],
-                    "current": "temperature_2m,apparent_temperature,precipitation,wind_speed_10m",
-                    "daily": "temperature_2m_max,temperature_2m_min,precipitation_probability_max",
-                    "hourly": "temperature_2m,apparent_temperature,precipitation_probability,precipitation,wind_speed_10m",
-                    "forecast_days": 3,
-                    "timezone": "auto",
-                },
-                timeout=8,
+        if coords is None:
+            geo = requests.get(
+                "https://geocoding-api.open-meteo.com/v1/search",
+                params={"name": city, "count": 5, "language": "fr", "format": "json"},
+                timeout=6,
             )
-            if w.status_code == 200:
-                data = w.json()
-                cur = data.get("current", {})
-                daily = data.get("daily", {})
-                dates = daily.get("time", [])
-                tmax = daily.get("temperature_2m_max", [])
-                tmin = daily.get("temperature_2m_min", [])
-                pluie = daily.get("precipitation_probability_max", [])
-                forecast = [
-                    {
-                        "date": dates[i],
-                        "tmax_c": tmax[i] if i < len(tmax) else None,
-                        "tmin_c": tmin[i] if i < len(tmin) else None,
-                        "proba_pluie_pct": pluie[i] if i < len(pluie) else None,
-                    }
-                    for i in range(len(dates))
-                ]
-
-                hourly = data.get("hourly", {})
-                times = hourly.get("time", [])
-                cur_time = str(cur.get("time") or "")
-                cur_date = cur_time[:10] or (times[0][:10] if times else "")
-                start_i = next((i for i, t in enumerate(times) if t >= cur_time[:13] + ":00"), 0)
-
-                def hv(key, i, nd=0):
-                    arr = hourly.get(key, [])
-                    v = arr[i] if i < len(arr) else None
-                    return None if v is None else (round(v, nd) if nd else int(round(v)))
-
-                rows = []
-                for i in range(start_i, min(start_i + 24, len(times))):
-                    day = times[i][:10]
-                    tomorrow = (datetime.date.fromisoformat(cur_date) + datetime.timedelta(days=1)).isoformat() if cur_date else ""
-                    label = "auj" if day == cur_date else ("dem" if day == tomorrow else day[5:])
-                    rows.append({"t": times[i], "h": f"{label} {times[i][11:13]}h", "temp_c": hv("temperature_2m", i),
-                                 "ress_c": hv("apparent_temperature", i), "pluie_pct": hv("precipitation_probability", i),
-                                 "pluie_mm": hv("precipitation", i, 1), "vent_kmh": hv("wind_speed_10m", i)})
-                out = {
-                    "ville": g.get("name", city),
-                    "maintenant": {
-                        "heure_locale": cur_time[11:16] or None,
-                        "temp_c": cur.get("temperature_2m"),
-                        "ressenti_c": cur.get("apparent_temperature"),
-                        "vent_kmh": cur.get("wind_speed_10m"),
-                        "pluie_mm": cur.get("precipitation"),
-                    },
-                    "previsions_3j": forecast,
-                    "creneaux_favorables_24h": best_windows(rows),
-                    "horaire": rows,
+            results = geo.json().get("results") if geo.status_code == 200 else None
+            if not results:
+                return {"info": "Météo non disponible"}
+            g = next((r for r in results if cc and str(r.get("country_code") or "").upper() == cc), results[0])
+            lat, lon = g["latitude"], g["longitude"]
+            label = g.get("name", city)
+            tz_geo = g.get("timezone")
+            cc_found = g.get("country_code")
+        w = requests.get(
+            "https://api.open-meteo.com/v1/forecast",
+            params={
+                "latitude": lat,
+                "longitude": lon,
+                "current": "temperature_2m,apparent_temperature,precipitation,wind_speed_10m",
+                "daily": "temperature_2m_max,temperature_2m_min,precipitation_probability_max",
+                "hourly": "temperature_2m,apparent_temperature,precipitation_probability,precipitation,wind_speed_10m",
+                "forecast_days": 3,
+                "timezone": "auto",
+            },
+            timeout=8,
+        )
+        if w.status_code == 200:
+            data = w.json()
+            cur = data.get("current", {})
+            daily = data.get("daily", {})
+            dates = daily.get("time", [])
+            tmax = daily.get("temperature_2m_max", [])
+            tmin = daily.get("temperature_2m_min", [])
+            pluie = daily.get("precipitation_probability_max", [])
+            forecast = [
+                {
+                    "date": dates[i],
+                    "tmax_c": tmax[i] if i < len(tmax) else None,
+                    "tmin_c": tmin[i] if i < len(tmin) else None,
+                    "proba_pluie_pct": pluie[i] if i < len(pluie) else None,
                 }
-                _WEATHER_CACHE[city] = (time.time(), out)
-                return out
+                for i in range(len(dates))
+            ]
+
+            hourly = data.get("hourly", {})
+            times = hourly.get("time", [])
+            cur_time = str(cur.get("time") or "")
+            cur_date = cur_time[:10] or (times[0][:10] if times else "")
+            start_i = next((i for i, t in enumerate(times) if t >= cur_time[:13] + ":00"), 0)
+
+            def hv(key, i, nd=0):
+                arr = hourly.get(key, [])
+                v = arr[i] if i < len(arr) else None
+                return None if v is None else (round(v, nd) if nd else int(round(v)))
+
+            rows = []
+            for i in range(start_i, min(start_i + 24, len(times))):
+                day = times[i][:10]
+                tomorrow = (datetime.date.fromisoformat(cur_date) + datetime.timedelta(days=1)).isoformat() if cur_date else ""
+                label_d = "auj" if day == cur_date else ("dem" if day == tomorrow else day[5:])
+                rows.append({"t": times[i], "h": f"{label_d} {times[i][11:13]}h", "temp_c": hv("temperature_2m", i),
+                             "ress_c": hv("apparent_temperature", i), "pluie_pct": hv("precipitation_probability", i),
+                             "pluie_mm": hv("precipitation", i, 1), "vent_kmh": hv("wind_speed_10m", i)})
+            out = {
+                "ville": label,
+                "maintenant": {
+                    "heure_locale": cur_time[11:16] or None,
+                    "temp_c": cur.get("temperature_2m"),
+                    "ressenti_c": cur.get("apparent_temperature"),
+                    "vent_kmh": cur.get("wind_speed_10m"),
+                    "pluie_mm": cur.get("precipitation"),
+                },
+                "previsions_3j": forecast,
+                "creneaux_favorables_24h": best_windows(rows),
+                "horaire": rows,
+            }
+            tz_val = data.get("timezone") or tz_geo
+            if tz_val:
+                out["timezone"] = tz_val
+            if cc_found:
+                out["pays"] = cc_found
+            _WEATHER_CACHE[cache_key] = (time.time(), out)
+            return out
     except Exception as err:
         logging.error(f"Erreur fetch_weather : {err}")
     return {"info": "Météo non disponible"}
@@ -882,6 +934,8 @@ def _dash_zones(c):
 
 
 def _dash_adherence(c):
+    if get_coach_mode() == "roadtrip":
+        return None
     today = c["today"]
     run_days = {a["d"] for a in c["recent"] if a.get("type") in RUN_TYPES}
     planned = [e for e in c["evts"] if e.get("category") in (None, "WORKOUT") and e.get("type") in (None, *RUN_TYPES)
@@ -1047,14 +1101,59 @@ def get_city_override():
         return None
 
 
+def set_timezone_name(tz_name: str, persist: bool = False):
+    """Applique immédiatement un fuseau horaire IANA (ex: Australia/Perth) à l'horloge du processus."""
+    tz = (tz_name or "").strip()
+    if not tz:
+        return None
+    try:
+        ZoneInfo(tz)
+        os.environ["TZ"] = tz
+        if hasattr(time, "tzset"):
+            time.tzset()
+        if persist:
+            kv_set("coach_tz", tz)
+        logging.info(f"Fuseau appliqué : {tz} (il est {datetime.datetime.now():%Y-%m-%d %H:%M})")
+        return tz
+    except Exception as err:
+        logging.warning(f"Fuseau '{tz}' non appliqué ({err}).")
+        return None
+
+
+def get_location_override():
+    try:
+        raw = kv_get("coach_loc")
+        if not raw:
+            return None
+        d = json.loads(raw)
+        if isinstance(d, dict) and isinstance(d.get("lat"), (int, float)) and isinstance(d.get("lon"), (int, float)):
+            return d
+    except Exception:
+        pass
+    return None
+
+
+def set_location_override(lat: float, lon: float, label: str = ""):
+    lbl = (label or "").strip()[:80] or f"Position GPS ({lat:.2f}, {lon:.2f})"
+    payload = {"lat": round(float(lat), 4), "lon": round(float(lon), 4), "label": lbl}
+    kv_set("coach_loc", json.dumps(payload, ensure_ascii=False))
+    kv_set("coach_city", "")
+    _WEATHER_CACHE.clear()
+    invalidate_cache()
+    return payload
+
+
 def set_city_override(city: str):
     c = (city or "").strip()
     if not c or c.lower() in ("reset", "auto", "defaut", "défaut", "profil", "off"):
         kv_set("coach_city", "")
+        kv_set("coach_loc", "")
+        kv_set("coach_tz", "")
         _WEATHER_CACHE.clear()
         invalidate_cache()
         return None
     kv_set("coach_city", c[:80])
+    kv_set("coach_loc", "")
     _WEATHER_CACHE.clear()
     invalidate_cache()
     return c[:80]
@@ -1247,6 +1346,23 @@ def _rt_workout_doc(template: str) -> str:
             "Cooldown\n"
             "- Retour au calme 5m Z1 HR"
         ),
+        "EXPRESS_FACILE": (
+            "Warmup\n"
+            "- Mise en route douce 5m Z1 HR\n\n"
+            "Main set\n"
+            "- Footing express facile 17m Z2 HR\n\n"
+            "Cooldown\n"
+            "- Retour au calme 3m Z1 HR"
+        ),
+        "EXPRESS_QUALITE": (
+            "Warmup\n"
+            "- Echauffement progressif 8m Z1-Z2 HR\n\n"
+            "Main set 6x\n"
+            "- Fartlek express 1m Z3-Z5 HR\n"
+            "- Recup trot facile 1m Z1-Z2 HR\n\n"
+            "Cooldown\n"
+            "- Retour au calme 5m Z1-Z2 HR"
+        ),
     }
     return docs[template]
 
@@ -1424,6 +1540,49 @@ def _pick_spaced_days(cand_days, k):
     return sorted(out)
 
 
+def _pick_today_hour(suggested_hour: str, weather, now):
+    """Évite de planifier aujourd'hui à une heure déjà passée. Retourne (heure_HH:MM_ou_None, planifiable_auj)."""
+    if now is None:
+        return suggested_hour, True
+    h_str = _hhmm(suggested_hour, default="07:30")
+    sh, sm = int(h_str[:2]), int(h_str[3:5])
+    sug_dt = datetime.datetime.combine(now.date(), datetime.time(sh, sm))
+    if sug_dt >= now + datetime.timedelta(minutes=15):
+        return h_str, True
+    if now.hour >= 19:
+        return None, False
+    today_iso = now.date().isoformat()
+    cands = []
+    for r in (weather or {}).get("horaire") or []:
+        t = str(r.get("t") or "")
+        if not t.startswith(today_iso + "T"):
+            continue
+        try:
+            hh = int(t[11:13])
+        except ValueError:
+            continue
+        if now.hour + 1 <= hh <= 20:
+            pen = _comfort_penalty(r)
+            cands.append((pen if pen is not None else 50.0, hh))
+    if cands:
+        cands.sort(key=lambda x: x[0])
+        return f"{cands[0][1]:02d}:00", True
+    return ("18:00", True) if now.hour < 17 else (f"{min(now.hour + 1, 19):02d}:00", True)
+
+
+def _plan_or_replace_roadtrip(date_iso: str, titre: str, desc: str, hour: str) -> str:
+    """Évite d'empiler deux séances le même jour en mode road trip : remplace une séance existante ce jour-là si besoin."""
+    try:
+        evts = _list_events(date_iso, date_iso)
+    except Exception:
+        evts = []
+    rt_ev = next((e for e in evts if "road trip" in str(e.get("name") or "").lower()), None)
+    target_ev = rt_ev or (evts[0] if len(evts) == 1 and evts[0].get("type") in (None, *RUN_TYPES) else None)
+    if target_ev:
+        return modifier_seance(date_iso, target_ev.get("name") or "", titre, desc, hour)
+    return planifier_seance(date_iso, titre, desc, hour)
+
+
 def planifier_semaine_roadtrip(nb_seances: int = 0, heure: str = "", semaine_prochaine: bool = False) -> str:
     """Planifie dans Intervals.icu les séances structurées (synchronisées sur la montre) pour la semaine en cours (ou suivante) en mode Road Trip.
 
@@ -1433,11 +1592,12 @@ def planifier_semaine_roadtrip(nb_seances: int = 0, heure: str = "", semaine_pro
         semaine_prochaine: True pour planifier la semaine prochaine (lundi à dimanche) au lieu de la semaine en cours.
     """
     try:
-        today = datetime.date.today()
+        now = datetime.datetime.now()
+        today = now.date()
         if nb_seances not in (0, 1, 2, 3):
             return "⚠️ Choisis 1, 2 ou 3 séances pour la semaine."
         prof, weather, well, acts, evts = get_all_data()
-        rt = roadtrip_assessment(prof, well, acts, evts, weather=weather, today=today)
+        rt = roadtrip_assessment(prof, well, acts, evts, weather=weather, today=today, now=now)
         nb = nb_seances if nb_seances in (1, 2, 3) else (rt["target"] if rt["target"] in (0, 1, 2, 3) else 2)
         if nb == 0:
             return "🛌 Cible actuelle : semaine off (0 séance). Rien n'a été planifié."
@@ -1447,10 +1607,10 @@ def planifier_semaine_roadtrip(nb_seances: int = 0, heure: str = "", semaine_pro
         monday = _monday(today)
         week_start = (monday + datetime.timedelta(days=7)) if semaine_prochaine else monday
         week_end = week_start + datetime.timedelta(days=6)
-        start_day = week_start if semaine_prochaine else (today + datetime.timedelta(days=1) if rt["already_ran_today"] else today)
+        start_day = week_start if semaine_prochaine else (today if rt["can_plan_today"] else (today + datetime.timedelta(days=1)))
 
-        # Si on est dimanche et qu'il ne reste plus assez de jours cette semaine, bascule proprement sur la semaine prochaine
-        if not semaine_prochaine and today.weekday() == 6 and (rt["already_ran_today"] or (nb >= 2 and rt["n_week"] == 0)):
+        # Si on est dimanche et qu'il ne reste plus assez de créneaux cette semaine, bascule proprement sur la semaine prochaine
+        if not semaine_prochaine and today.weekday() == 6 and (not rt["can_plan_today"] or rt["already_ran_today"] or (nb >= 2 and rt["n_week"] == 0)):
             semaine_prochaine = True
             week_start = monday + datetime.timedelta(days=7)
             week_end = week_start + datetime.timedelta(days=6)
@@ -1485,7 +1645,7 @@ def planifier_semaine_roadtrip(nb_seances: int = 0, heure: str = "", semaine_pro
         if not chosen:
             return "⚠️ Aucun jour libre disponible sur la semaine pour ajouter une séance."
 
-        hour = _hhmm(heure, default=rt["suggested_hour"]) if (heure or "").strip() else rt["suggested_hour"]
+        default_hour = _hhmm(heure, default=rt["suggested_hour"]) if (heure or "").strip() else rt["suggested_hour"]
         poor_recup = (rt["recup_label"] == "basse") or (rt["risk_statut"] == "DANGER" and bool(rt["pain"]))
         pain = rt["pain"]
 
@@ -1513,9 +1673,11 @@ def planifier_semaine_roadtrip(nb_seances: int = 0, heure: str = "", semaine_pro
             )
             if not pt or not pd:
                 continue
-            res = planifier_seance(d_target.isoformat(), pt, pd, hour)
+            h_day = (rt["today_hour"] if (d_target == today and not (heure or "").strip()) else default_hour)
+            res = planifier_seance(d_target.isoformat(), pt, pd, h_day)
             if res.startswith("✅"):
-                created.append(f"• {JOURS_FR[d_target.weekday()].capitalize()} {d_target:%d/%m} à {hour} : <b>{_esc(pt)}</b>")
+                badge = " ⌚" if "validées" in res else (" ⚠️" if "n'a pas découpé" in res else "")
+                created.append(f"• {JOURS_FR[d_target.weekday()].capitalize()} {d_target:%d/%m} à {h_day} : <b>{_esc(pt)}</b>{badge}")
                 kind_sim = _classify_planned({"nom": pt, "desc": pd})
                 sim_days.append({"d": d_target.isoformat(), "date": d_target, "kind": kind_sim})
                 n_w += 1
@@ -1537,9 +1699,13 @@ def planifier_semaine_roadtrip(nb_seances: int = 0, heure: str = "", semaine_pro
         return f"⚠️ Erreur lors de la planification de la semaine : {err}"
 
 
-def roadtrip_assessment(prof, well, acts, evts, weather=None, today=None, week_target=None):
+def roadtrip_assessment(prof, well, acts, evts, weather=None, today=None, week_target=None, now=None):
     """Calcule l'état complet du mode Road Trip et la séance recommandée de manière 100 % déterministe."""
-    today = today or datetime.date.today()
+    if now is None and today is None:
+        now = datetime.datetime.now()
+    today = today or (now.date() if now else datetime.date.today())
+    if now is not None and now.date() != today:
+        now = None
     iso = today.isoformat()
     monday = _monday(today)
     sunday = monday + datetime.timedelta(days=6)
@@ -1574,7 +1740,7 @@ def roadtrip_assessment(prof, well, acts, evts, weather=None, today=None, week_t
     real_danger = (risk.get("statut") == "DANGER") and (bool(risk.get("signaux_physio")) or acute_7d_load >= 150)
     poor_recup = (recup.get("label") == "basse") or real_danger or bool(pain)
 
-    # Météo / chaleur
+    # Météo / chaleur + créneau réellement futur si on planifie aujourd'hui
     tmax = None
     if isinstance(weather, dict):
         p3 = weather.get("previsions_3j") or []
@@ -1585,6 +1751,8 @@ def roadtrip_assessment(prof, well, acts, evts, weather=None, today=None, week_t
     heat_warn = tmax is not None and tmax >= 25
     usual = usual_train_hour((acts or {}).get("brut_recent", []), today)
     suggested_hour = "07:30" if heat_warn else f"{usual:02d}:00"
+    today_hour, slot_today_ok = _pick_today_hour(suggested_hour, weather, now)
+    can_plan_today = (not already_ran_today) and slot_today_ok
 
     # Séances encore prévues cette semaine dans Intervals
     planned_rest = sorted(
@@ -1656,6 +1824,8 @@ def roadtrip_assessment(prof, well, acts, evts, weather=None, today=None, week_t
         "heat_warn": heat_warn,
         "tmax_c": tmax,
         "suggested_hour": suggested_hour,
+        "today_hour": today_hour or suggested_hour,
+        "can_plan_today": can_plan_today,
         "planned_rest": planned_rest,
         "conflit_calendrier": conflit,
         "conflit_evt": conflit_evt,
@@ -1689,10 +1859,53 @@ def _dash_roadtrip(c):
     return "MODE ROAD TRIP (maintien 1 à 3 séances/semaine) : " + " | ".join(parts)
 
 
-def format_roadtrip_card(prof, weather, well, acts, evts, today=None):
+def format_express_card(prof, weather, well, acts, evts, today=None, now=None):
+    """Séance courte structurée de 25 min prête pour la montre (zéro coût Gemini)."""
+    rt = roadtrip_assessment(prof, well, acts, evts, weather=weather, today=today, now=now)
+    lthr = (prof or {}).get("lthr")
+    z2_cue = _hr_cue(lthr, "facile")
+    easy_codes = {"REPOS_SEMAINE", "PRUDENCE_DOULEUR", "REPRISE_COUPURE", "ALLEGE_RECUP", "FACILE_48H", "OBJECTIF_SEMAINE_ATTEINT", "BONUS_AEROBIE"}
+    easy_only = rt["code"] in easy_codes or bool(rt["pain"]) or rt["n_qual_7d"] >= 1
+    if easy_only:
+        titre = "Express 25 min — Footing facile Z2"
+        plan_titre = "Express 25m Z2 (Road Trip)"
+        plan_desc = _rt_workout_doc("EXPRESS_FACILE")
+        presc = f"5 min Z1 + 17 min Z2 facile ({z2_cue}) + 3 min retour au calme (25 min total)."
+        why = "format facile retenu (intensité déjà faite récemment, reprise ou prudence récup)"
+    else:
+        titre = "Express 25 min — Fartlek 6 x 1 min"
+        plan_titre = "Express 25m Fartlek 6x1m (Road Trip)"
+        plan_desc = _rt_workout_doc("EXPRESS_QUALITE")
+        presc = "8 min Z1-Z2 + 6 x (1 min soutenu Z3-Z5 / 1 min trot) + 5 min retour au calme (25 min total)."
+        why = "format dynamique court qui protège ton moteur cardio en 25 min chrono"
+    lines = [
+        "⏱️ <b>Mode Road Trip — Séance Express 25 min</b>",
+        "",
+        f"<b>👉 {_esc(titre)}</b>",
+        _esc(presc),
+        f"<i>Pourquoi : {_esc(why)}.</i>",
+        "",
+        "⌚ <b>Étapes montre (Intervals.icu) :</b>",
+        f"<code>{_esc(plan_desc)}</code>",
+    ]
+    tok = _save_rt_token(
+        "rt_plan",
+        f"{rt['today']}|exp|{'easy' if easy_only else 'qual'}",
+        {"titre": plan_titre, "desc": plan_desc, "h": rt["suggested_hour"], "h_today": rt["today_hour"]},
+    )
+    row_plan = []
+    if rt["can_plan_today"]:
+        row_plan.append((f"📅 Planifier auj. ({rt['today_hour']})", f"rt_p0|{tok}"))
+    row_plan.append((f"📅 Planifier dem. ({rt['suggested_hour']})", f"rt_p1|{tok}"))
+    buttons = [row_plan, [("↩️ Séance normale", "rt_show|now")]]
+    return "\n".join(lines), buttons
+
+
+def format_roadtrip_card(prof, weather, well, acts, evts, today=None, now=None):
     """Carte HTML synthétique + boutons inline pour /seance (/run) et /mode roadtrip (zéro coût Gemini)."""
-    rt = roadtrip_assessment(prof, well, acts, evts, weather=weather, today=today)
-    city = get_city_override() or (prof or {}).get("city") or DEFAULT_CITY
+    rt = roadtrip_assessment(prof, well, acts, evts, weather=weather, today=today, now=now)
+    loc = get_location_override()
+    city = (loc["label"] if loc else None) or get_city_override() or (prof or {}).get("city") or DEFAULT_CITY
     done_str = ", ".join(f"{g['d'][5:]} ({g['kind']}, {g['km']:.1f} km)" for g in reversed(rt["week_runs"])) or "aucune"
     last_r = ("aujourd'hui" if rt["days_since_run"] == 0 else f"il y a {rt['days_since_run']} j" if rt["days_since_run"] is not None else "aucune sur 90 j")
     lines = [
@@ -1718,26 +1931,30 @@ def format_roadtrip_card(prof, weather, well, acts, evts, today=None):
     buttons = []
     if rt["conflit_evt"] and rt["plan_titre"]:
         ce = rt["conflit_evt"]
+        h_ce = rt["today_hour"] if ce.get("d") == rt["today"] else rt["suggested_hour"]
         atok = _save_rt_token(
             "rt_adapt",
             f"{ce.get('d')}|{ce.get('nom')}|{rt['code']}",
-            {"d": ce.get("d"), "old": ce.get("nom") or "", "titre": rt["plan_titre"], "desc": rt["plan_desc"], "h": rt["suggested_hour"]},
+            {"d": ce.get("d"), "old": ce.get("nom") or "", "titre": rt["plan_titre"], "desc": rt["plan_desc"], "h": h_ce},
         )
         buttons.append([(f"🔄 Adapter '{str(ce.get('nom') or 'séance')[:22]}' ({str(ce.get('d'))[5:]})", f"rt_adapt|{atok}")])
     if rt["plan_titre"] and rt["code"] not in ("REPOS_SEMAINE", "OBJECTIF_SEMAINE_ATTEINT"):
         tok = _save_rt_token(
             "rt_plan",
             f"{rt['today']}|{rt['code']}|{rt['target']}",
-            {"titre": rt["plan_titre"], "desc": rt["plan_desc"], "h": rt["suggested_hour"]},
+            {"titre": rt["plan_titre"], "desc": rt["plan_desc"], "h": rt["suggested_hour"], "h_today": rt["today_hour"]},
         )
         row_plan = []
-        if not rt["already_ran_today"]:
-            row_plan.append((f"📅 Planifier auj. ({rt['suggested_hour']})", f"rt_p0|{tok}"))
+        if rt["can_plan_today"]:
+            row_plan.append((f"📅 Planifier auj. ({rt['today_hour']})", f"rt_p0|{tok}"))
         row_plan.append((f"📅 Planifier dem. ({rt['suggested_hour']})", f"rt_p1|{tok}"))
         buttons.append(row_plan)
     if rt["target"] != 0:
         wk_nb = rt["target"] if rt["target"] in (1, 2, 3) else 2
-        buttons.append([(f"📆 Planifier la semaine ({wk_nb} séances -> montre)", f"rt_wk|{wk_nb}")])
+        buttons.append([
+            (f"📆 Semaine ({wk_nb} -> montre)", f"rt_wk|{wk_nb}"),
+            ("⏱️ Express 25 min", "rt_exp|now"),
+        ])
     buttons.append([("1/sem", "rt_tgt|1"), ("2/sem", "rt_tgt|2"), ("3/sem", "rt_tgt|3"), ("1-3 auto", "rt_tgt|auto")])
     buttons.append([("🛌 Semaine off", "rt_tgt|0"), ("🏁 Mode Prépa", "rt_mode|prepa")])
     return "\n".join(lines), buttons
@@ -1836,6 +2053,8 @@ def _dash_enveloppe(c):
 
 def _dash_prepa(c):
     """Semaine du plan en cours (noms « S3 E2 » du calendrier) : le coach situe l'athlète dans la préparation."""
+    if get_coach_mode() == "roadtrip":
+        return None
     today = c["today"]
     nums, cur = [], {}
     for e in c["evts"]:
@@ -2796,7 +3015,11 @@ def _load_all_data():
     gear = f_gear.result()
     if gear:
         prof = dict(prof, materiel=gear)
-    weather = fetch_weather(get_city_override() or prof.get("city") or DEFAULT_CITY)
+    loc = get_location_override()
+    if loc:
+        weather = fetch_weather(coords=(loc["lat"], loc["lon"], loc.get("label")))
+    else:
+        weather = fetch_weather(get_city_override() or prof.get("city") or DEFAULT_CITY, country_code=prof.get("country") or "")
     acts = f_acts.result()
     acts["detail_dernieres_courses"] = fetch_run_details(acts)
     return prof, weather, f_well.result(), acts, f_evts.result()
@@ -2892,6 +3115,26 @@ def _delete_event(ev, batch):
     return True
 
 
+def _is_structured_desc(desc: str) -> bool:
+    return any(l.strip().startswith('- ') and re.search(r'\b\d+[ms]\b', l) for l in (desc or '').splitlines())
+
+
+def _workout_parse_note(resp, desc: str) -> str:
+    if not _is_structured_desc(desc):
+        return ''
+    try:
+        js = resp.json()
+    except Exception:
+        return ''
+    if not isinstance(js, dict) or 'workout_doc' not in js:
+        return ''
+    wdoc = js.get('workout_doc')
+    steps = wdoc.get('steps') if isinstance(wdoc, dict) else None
+    if isinstance(steps, list) and steps:
+        return f' ⌚ Étapes montre validées ({len(steps)} bloc(s)).'
+    return " ⚠️ Intervals.icu n'a pas découpé d'étapes montre : vérifie la séance dans le calendrier."
+
+
 def planifier_seance(date_str: str, titre: str, description: str = "", heure: str = "18:00") -> str:
     """Planifie une séance de course à pied dans le calendrier Intervals.icu.
 
@@ -2923,7 +3166,7 @@ def planifier_seance(date_str: str, titre: str, description: str = "", heure: st
         r = requests.post(f"{BASE}/events", auth=AUTH, json=payload, timeout=8)
         if r.status_code in (200, 201):
             invalidate_cache()
-            return f"✅ Séance '{name}' planifiée le {d} à {h}."
+            return f"✅ Séance '{name}' planifiée le {d} à {h}.{_workout_parse_note(r, payload['description'])}"
         logging.error(f"planifier_seance : HTTP {r.status_code} {r.text[:200]}")
         return f"⚠️ Intervals.icu a refusé la création (HTTP {r.status_code})."
     except DateError as e:
@@ -2965,7 +3208,8 @@ def modifier_seance(date_str: str, titre_actuel: str = "", nouveau_titre: str = 
         if r.status_code in (200, 204):
             invalidate_cache()
             return (f"✅ Séance '{name}' du {d} à {h} mise à jour. Avant : « {old_name} »"
-                    + (f" — {old_desc[:140].replace(chr(10), ' | ')}{'…' if len(old_desc) > 140 else ''}" if old_desc else "") + ".")
+                    + (f" — {old_desc[:140].replace(chr(10), ' | ')}{'…' if len(old_desc) > 140 else ''}" if old_desc else "") + "."
+                    + _workout_parse_note(r, desc))
         logging.error(f"modifier_seance : HTTP {r.status_code} {r.text[:200]}")
         return f"⚠️ Intervals.icu a refusé la modification (HTTP {r.status_code})."
     except DateError as e:
@@ -3125,7 +3369,15 @@ def configurer_mode(mode: str = "", seances_semaine: str = "", ville: str = "") 
             changes.append("cible semaine : " + ("semaine off (0)" if tgt == 0 else f"{tgt} séance(s)" if tgt else "1-3 flexible"))
         if (ville or "").strip():
             c = set_city_override(ville)
-            changes.append(f"ville météo : {c}" if c else "ville météo réinitialisée (profil Intervals)")
+            if c:
+                cc = _country_code((fetch_profile() or {}).get("country") or "")
+                w_new = fetch_weather(c, country_code=cc)
+                if isinstance(w_new, dict) and w_new.get("timezone"):
+                    set_timezone_name(w_new["timezone"], persist=True)
+                changes.append(f"ville météo : {(w_new or {}).get('ville') or c}")
+            else:
+                apply_timezone()
+                changes.append("ville météo et fuseau réinitialisés (profil Intervals)")
         if not changes:
             cur = get_coach_mode()
             tgt = get_week_target()
@@ -3192,10 +3444,10 @@ MODES (la ligne MODE DE RÉPONSE du message indique lequel appliquer)
   2. Respect du plan et gestion de l'allure : consigne du calendrier par rapport au réalisé, et le choix de l'athlète (ce qu'il a bien décidé, ou pas).
   3. Réponse cardiaque et dérive : raconte la séance par phases (minutes ou km, plages de FC), en partant de l'enjeu que pose le contexte (séance dure récente, fatigue, chaleur) : « le risque était X, les chiffres montrent Y ». Ajoute la part du temps sous la FC cible (fc_cumul), le pic de FC et son moment, la dérive ou le découplage. Pour une séance à intervalles, lap par lap et minute par minute (par_min).
   4. Économie de course : seulement si cadence, puissance ou dynamique de course sont fournies. Stabilité du premier au dernier tiers (dérive en %) et ce que cela dit des muscles et des tendons.
-  5. Bilan pour l'objectif et suite du programme : ce que la séance valide dans la semaine (SEMAINE EN COURS), l'effet sur l'objectif, puis « Pour la suite » avec les prochaines séances du calendrier, leurs consignes et ce qu'il faut surveiller.
+  5. Bilan pour l'objectif et suite du programme : ce que la séance valide dans la semaine (SEMAINE EN COURS), l'effet sur l'objectif, puis « Pour la suite » avec les prochaines séances du calendrier, leurs consignes et ce qu'il faut surveiller. (En mode ROAD TRIP, remplace l'objectif 5 km / programme par le maintien de la semaine 1-3 séances, l'équilibre facile/qualité et la prochaine séance recommandée.)
   Pas de liste des splits km par km sauf anomalie. N'ouvre jamais par l'alerte de surcharge : si elle est active et pas encore donnée, une phrase dans la section 5. Termine par UNE question courte sur les sensations (jambes, souffle, douleurs), que les données ne disent pas. 300 à 450 mots. Pour une ANALYSE sur un point précis (« ai-je respecté les fractions ? »), réponds d'abord à ce point avec les chiffres lap par lap, puis le brief condensé.
-- BRIEF (matin) : commence par une phrase humaine sur ce qui compte le plus ce matin, puis (a) récupération chiffrée par rapport à ses références ; (b) charge et tendance ; (c) séance du jour : la garder ou l'adapter, avec une prescription précise (durée, allure ou plage de FC justifiée par ses données, météo du créneau si elle compte) ; (d) un seul point de vigilance ; (e) objectif : une seule ligne, uniquement le lundi ou si un indicateur a nettement bougé. 150 à 250 mots, intertitres courts en gras autorisés.
-- BILAN (hebdomadaire) : (a) volume réalisé par rapport à l'enveloppe, charge, fatigue, adhérence au plan ; (b) section OBJECTIF détaillée à partir de la ligne OBJECTIF du tableau de bord : estimation actuelle du 5 km, écart, progression nécessaire par semaine, tendance, verdict honnête sur la faisabilité (ni complaisant ni alarmiste) et ajustement du plan si besoin ; (c) les 3 séances clés de la semaine à venir, dans l'enveloppe de charge. 300 à 500 mots.
+- BRIEF (matin) : commence par une phrase humaine sur ce qui compte le plus ce matin, puis (a) récupération chiffrée par rapport à ses références ; (b) charge et tendance ; (c) séance du jour : la garder ou l'adapter, avec une prescription précise (durée, allure ou plage de FC justifiée par ses données, météo du créneau si elle compte) ; (d) un seul point de vigilance ; (e) objectif : une seule ligne, uniquement le lundi ou si un indicateur a nettement bougé (en mode ROAD TRIP, remplace par l'état de maintien de la semaine 1-3 séances). 150 à 250 mots, intertitres courts en gras autorisés.
+- BILAN (hebdomadaire) : (a) volume réalisé par rapport à l'enveloppe, charge, fatigue, adhérence au plan ; (b) section OBJECTIF détaillée à partir de la ligne OBJECTIF du tableau de bord : estimation actuelle du 5 km, écart, progression nécessaire par semaine, tendance, verdict honnête sur la faisabilité (ni complaisant ni alarmiste) et ajustement du plan si besoin ; (c) les 3 séances clés de la semaine à venir, dans l'enveloppe de charge. (En mode ROAD TRIP : remplace (b) et (c) par le maintien 1-3 séances/semaine, l'équilibre facile/qualité, la récup de route et les options flexibles pour la semaine suivante, sans aucune culpabilité ni objectif 5 km.) 300 à 500 mots.
 - SUIVI (message automatique) : prends des nouvelles comme un coach qui n'a rien oublié : 1 à 3 phrases chaleureuses, une seule question, aucun chiffre sauf s'il aide.
 - PLANIFICATION : vérifie l'ENVELOPPE DE CHARGE, appelle l'outil, puis confirme en 1 à 3 phrases (ou explique ce qui dépasse l'enveloppe et propose une alternative).
 - LIBRE (message vocal ou photo) : déduis le mode du contenu. Pour une photo (chaussures, repas, capture d'écran, paysage de sortie...), regarde l'image et réagis comme un coach qui la découvre, avec un conseil concret si elle s'y prête.
@@ -3562,7 +3814,7 @@ def make_prompt(prof, weather, well, acts, evts, user_msg, series="auto"):
         "TABLEAU DE BORD (calculé par le code à partir des données ci-dessus : fiable, cite ces chiffres, ne les recalcule pas) :\n"
         + ("\n".join(dashboard_lines(prof, well, acts, evts)) or "(indisponible)"),
         "",
-        (f"Mode actif : ROAD TRIP / MAINTIEN (1 à 3 séances/semaine, maintien de la forme sans programme figé ; ville météo : {get_city_override() or (prof or {}).get('city') or DEFAULT_CITY})." if get_coach_mode() == "roadtrip" else f"Objectif prioritaire : {GOAL_TEXT} le {GOAL_DATE.strftime('%d/%m/%Y')} ({goal_line})."),
+        (f"Mode actif : ROAD TRIP / MAINTIEN (1 à 3 séances/semaine, maintien de la forme sans programme figé ; lieu météo : {(get_location_override() or {}).get('label') or get_city_override() or (prof or {}).get('city') or DEFAULT_CITY})." if get_coach_mode() == "roadtrip" else f"Objectif prioritaire : {GOAL_TEXT} le {GOAL_DATE.strftime('%d/%m/%Y')} ({goal_line})."),
         f"Aujourd'hui : {JOURS_FR[today.weekday()]} {today.isoformat()}.",
         f"Repères de dates : {reperes}.",
         _block("SURVEILLANCE SURCHARGE (statut, signaux et consigne)", surveillance_info(well, acts)),
@@ -3867,16 +4119,22 @@ async def handle_voice(update: Update, context: ContextTypes.DEFAULT_TYPE):
                     ("[Message vocal] " + heard[:600],))
         ack_alert(well, ans, acts)
         ack_followups(ans)
+        ans, emoji = extract_reaction(ans)
     except AIError as e:
-        ans, save = str(e), False
+        ans, save, emoji = str(e), False, None
     except Exception:
         logging.exception("handle_voice")
-        ans, save = "⚠️ Erreur interne, réessaie dans un instant.", False
+        ans, save, emoji = "⚠️ Erreur interne, réessaie dans un instant.", False, None
     finally:
         await _stop_typing(typing)
+    if emoji and getattr(update.message, "message_id", None):
+        await asyncio.to_thread(tg_react, cid, update.message.message_id, emoji)
     await send_reply(cid, ans, save=save)
     if heard and save:
-        asyncio.create_task(asyncio.to_thread(extract_feelings, heard))
+        if PAIN_HINT.search(heard):
+            await asyncio.to_thread(extract_feelings, heard)
+        else:
+            asyncio.create_task(asyncio.to_thread(extract_feelings, heard))
 
 
 async def handle_photo(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -3923,7 +4181,31 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
         logging.debug("erreur ignorée", exc_info=True)
     action, _, tok = str(q.data or "").partition("|")
     cid = q.message.chat_id if q.message else TG_USER
-    if action in ("rt_mode", "rt_tgt", "rt_show", "rt_p0", "rt_p1", "rt_adapt", "rt_wk"):
+    if action == "feel":
+        try:
+            await q.edit_message_reply_markup(reply_markup=None)
+        except Exception:
+            logging.debug("erreur ignorée", exc_info=True)
+        today_iso = datetime.date.today().isoformat()
+        if tok == "5":
+            db_exec("INSERT INTO feel_log (d, jambes, energie, humeur, note) VALUES (?, 5, 5, 5, 'retour rapide')", (today_iso,))
+            msg_f = "🟢 Noté : jambes fraîches ! Je garde la main normale pour la suite."
+        elif tok == "3":
+            db_exec("INSERT INTO feel_log (d, jambes, energie, note) VALUES (?, 3, 3, 'retour rapide')", (today_iso,))
+            msg_f = "🟡 Noté : sensations correctes."
+        elif tok == "2":
+            db_exec("INSERT INTO feel_log (d, jambes, energie, note) VALUES (?, 2, 2, 'jambes lourdes post-séance')", (today_iso,))
+            msg_f = "🟠 Noté : jambes lourdes. J'en tiens compte pour la prochaine séance."
+        elif tok == "pain":
+            db_exec("INSERT INTO feel_log (d, jambes, douleur_zone, douleur_int, note) VALUES (?, 2, 'gêne post-séance', 5, 'retour rapide')", (today_iso,))
+            msg_f = "🔴 Noté : gêne signalée, j'écarte l'intensité par prudence. Écris-moi ou envoie un vocal avec la zone exacte si tu veux affiner."
+        else:
+            msg_f = "⚠️ Ressenti non reconnu."
+        save_chat_msg("athlete", f"[Ressenti rapide] {tok}")
+        save_chat_msg("coach", msg_f)
+        await asyncio.to_thread(tg_send, cid, msg_f)
+        return
+    if action in ("rt_mode", "rt_tgt", "rt_show", "rt_exp", "rt_p0", "rt_p1", "rt_adapt", "rt_wk", "rt_nwk"):
         try:
             await q.edit_message_reply_markup(reply_markup=None)
         except Exception:
@@ -3958,10 +4240,27 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
             card, btns = await asyncio.to_thread(format_roadtrip_card, prof, weather, well, acts, evts)
             await asyncio.to_thread(tg_send, cid, card, btns)
             return
+        if action == "rt_exp":
+            prof, weather, well, acts, evts = await asyncio.to_thread(get_all_data)
+            card, btns = await asyncio.to_thread(format_express_card, prof, weather, well, acts, evts)
+            await asyncio.to_thread(tg_send, cid, card, btns)
+            return
         if action == "rt_wk":
             nb_wk = int(tok) if tok in ("1", "2", "3") else 0
             res = await asyncio.to_thread(planifier_semaine_roadtrip, nb_wk)
             save_chat_msg("athlete", f"[Bouton Road Trip] Planifier la semaine ({nb_wk or 'auto'})")
+            save_chat_msg("coach", "[Action] " + html.unescape(re.sub(r"<[^>]+>", "", res)))
+            await asyncio.to_thread(tg_send, cid, res)
+            return
+        if action == "rt_nwk":
+            next_mon = _monday(datetime.date.today()) + datetime.timedelta(days=7)
+            if tok == "0":
+                set_week_target("0", today=next_mon)
+                res = f"🛌 Semaine du {next_mon:%d/%m} passée en <b>Semaine off</b> (repos complet, brief matinal en pause)."
+            else:
+                nb_wk = int(tok) if tok in ("1", "2", "3") else 2
+                res = await asyncio.to_thread(planifier_semaine_roadtrip, nb_wk, "", True)
+            save_chat_msg("athlete", f"[Bouton Bilan] Semaine prochaine ({tok})")
             save_chat_msg("coach", "[Action] " + html.unescape(re.sub(r"<[^>]+>", "", res)))
             await asyncio.to_thread(tg_send, cid, res)
             return
@@ -3984,7 +4283,8 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
             return
         pinfo = json.loads(raw_p)
         target_d = (datetime.date.today() + datetime.timedelta(days=(0 if action == "rt_p0" else 1))).isoformat()
-        res = await asyncio.to_thread(planifier_seance, target_d, pinfo["titre"], pinfo["desc"], pinfo.get("h") or "07:30")
+        h_use = (pinfo.get("h_today") or pinfo.get("h") or "18:00") if action == "rt_p0" else (pinfo.get("h") or "07:30")
+        res = await asyncio.to_thread(_plan_or_replace_roadtrip, target_d, pinfo["titre"], pinfo["desc"], h_use)
         save_chat_msg("athlete", f"[Bouton Road Trip] Planifier {pinfo['titre']} le {target_d}")
         save_chat_msg("coach", "[Action] " + html.unescape(re.sub(r"<[^>]+>", "", res)))
         await asyncio.to_thread(tg_send, cid, res)
@@ -4047,6 +4347,7 @@ def _data_signature():
                   "(SELECT COUNT(*) FROM efforts), (SELECT COUNT(*) FROM feel_log), (SELECT COUNT(*) FROM seen_acts), "
                   "(SELECT COUNT(*) FROM seen_well), (SELECT COUNT(*) FROM seen_reports), (SELECT COALESCE(MAX(id), 0) FROM chat_history), "
                   "(SELECT COALESCE(v, '') FROM kv WHERE k='coach_mode'), (SELECT COALESCE(v, '') FROM kv WHERE k='coach_city'), "
+                  "(SELECT COALESCE(v, '') FROM kv WHERE k='coach_loc'), (SELECT COALESCE(v, '') FROM kv WHERE k='coach_tz'), "
                   "(SELECT COALESCE(v, '') FROM kv WHERE k=?)", (_week_target_key(),), fetch=True)[0]
     return "-".join(str(x) for x in row)
 
@@ -4259,14 +4560,22 @@ async def handle_seance(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return
     cid = update.effective_chat.id
     args = getattr(context, "args", None) or []
+    express = False
     if args:
-        try:
-            set_week_target(args[0])
-        except ValueError as e:
-            await asyncio.to_thread(tg_send, cid, f"⚠️ {e}")
-            return
+        arg0 = str(args[0]).strip().lower()
+        if arg0 in ("25", "25m", "25min", "express", "court", "rapide"):
+            express = True
+        else:
+            try:
+                set_week_target(args[0])
+            except ValueError as e:
+                await asyncio.to_thread(tg_send, cid, f"⚠️ {e}")
+                return
     prof, weather, well, acts, evts = await asyncio.to_thread(get_all_data)
-    card, btns = await asyncio.to_thread(format_roadtrip_card, prof, weather, well, acts, evts)
+    if express:
+        card, btns = await asyncio.to_thread(format_express_card, prof, weather, well, acts, evts)
+    else:
+        card, btns = await asyncio.to_thread(format_roadtrip_card, prof, weather, well, acts, evts)
     if get_coach_mode() != "roadtrip":
         card = "ℹ️ <i>Tu es actuellement en mode Prépa (envoie /mode roadtrip pour l'activer par défaut).</i>\n\n" + card
     await asyncio.to_thread(tg_send, cid, card, btns)
@@ -4278,25 +4587,60 @@ async def handle_ville(update: Update, context: ContextTypes.DEFAULT_TYPE):
     cid = update.effective_chat.id
     args = getattr(context, "args", None) or []
     if not args:
-        cur = get_city_override()
+        loc = get_location_override()
+        cur = (loc["label"] if loc else None) or get_city_override()
+        tz = os.environ.get("TZ") or "serveur"
         await asyncio.to_thread(
             tg_send, cid,
-            f"📍 <b>Ville météo active :</b> {_esc(cur) if cur else 'celle du profil Intervals (par défaut)'}.\n"
-            "Envoie <code>/ville Esperance</code> pour la changer pendant le road trip, ou <code>/ville reset</code> pour revenir au profil.",
+            f"📍 <b>Lieu météo actif :</b> {_esc(cur) if cur else 'celui du profil Intervals (par défaut)'} · fuseau <code>{_esc(tz)}</code>.\n"
+            "Envoie <code>/ville Esperance</code>, partage directement ta <b>position GPS</b> dans Telegram, ou envoie <code>/ville reset</code>.",
         )
         return
     new_city = set_city_override(" ".join(args))
     if not new_city:
-        await asyncio.to_thread(tg_send, cid, "✅ Ville météo réinitialisée sur ton profil Intervals.")
+        await asyncio.to_thread(apply_timezone)
+        await asyncio.to_thread(tg_send, cid, "✅ Lieu météo et fuseau horaire réinitialisés sur ton profil Intervals.")
         return
-    w = await asyncio.to_thread(fetch_weather, new_city)
+    prof = await asyncio.to_thread(fetch_profile)
+    cc = _country_code((prof or {}).get("country") or "")
+    try:
+        w = await asyncio.to_thread(fetch_weather, new_city, cc)
+    except TypeError:
+        w = await asyncio.to_thread(fetch_weather, new_city)
+    tz_applied = set_timezone_name((w or {}).get("timezone") or "", persist=True)
     now_w = (w or {}).get("maintenant") or {}
     best = (w or {}).get("creneaux_favorables_24h") or []
+    pays = f" ({w['pays']})" if (w or {}).get("pays") else ""
     info = f" ({now_w['temp_c']}°C, vent {now_w['vent_kmh']} km/h)" if now_w.get("temp_c") is not None else ""
+    tz_line = f"\n🕒 Fuseau aligné : <code>{_esc(tz_applied)}</code> (heure locale {datetime.datetime.now():%H:%M})" if tz_applied else ""
     best_line = f"\n🌦️ Meilleur créneau 24 h : {_esc(best[0])}" if best else ""
-    await asyncio.to_thread(tg_send, cid, f"✅ Ville météo mise à jour : <b>{_esc((w or {}).get('ville') or new_city)}</b>{info}.{best_line}")
+    await asyncio.to_thread(
+        tg_send, cid,
+        f"✅ Ville météo mise à jour : <b>{_esc((w or {}).get('ville') or new_city)}</b>{pays}{info}.{tz_line}{best_line}",
+    )
 
-BUILD = "2026-12-20-watch"
+
+async def handle_location(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Position GPS partagée dans Telegram : met à jour la météo locale exacte et le fuseau horaire (idéal en camp isolé)."""
+    if not _authorized(update) or not update.message or not update.message.location:
+        return
+    cid = update.effective_chat.id
+    lat, lon = update.message.location.latitude, update.message.location.longitude
+    loc = set_location_override(lat, lon)
+    w = await asyncio.to_thread(fetch_weather, "", "", (lat, lon, loc["label"]))
+    tz_applied = set_timezone_name((w or {}).get("timezone") or "", persist=True)
+    now_w = (w or {}).get("maintenant") or {}
+    best = (w or {}).get("creneaux_favorables_24h") or []
+    info = f" ({now_w['temp_c']}°C, ressenti {now_w.get('ressenti_c')}°C, vent {now_w['vent_kmh']} km/h)" if now_w.get("temp_c") is not None else ""
+    tz_line = f"\n🕒 Fuseau aligné : <code>{_esc(tz_applied)}</code> (heure locale {datetime.datetime.now():%H:%M})" if tz_applied else ""
+    best_line = f"\n🌦️ Meilleur créneau 24 h : {_esc(best[0])}" if best else ""
+    await asyncio.to_thread(
+        tg_send, cid,
+        f"📍 <b>Position GPS enregistrée</b> ({lat:.3f}, {lon:.3f}){info}.{tz_line}{best_line}",
+        [[("🏃 Séance adaptée", "rt_show|now"), ("⏱️ Express 25 min", "rt_exp|now")]],
+    )
+
+BUILD = "2026-12-20-roadtrip-pro"
 _OPTIONAL_WELLNESS = ("hrv", "rhr", "sleep_h", "weight", "sleep_score", "readiness", "vo2max", "fatigue", "soreness", "stress", "mood", "motivation")
 
 
@@ -4353,8 +4697,9 @@ def diagnostic():
              f"{n('SELECT COUNT(*) FROM chat_history')} messages · carnet {len(kv_get('chat_summary') or '')} car. · base {size} Ko")
     cm = get_coach_mode()
     ct = get_week_target()
-    cc = get_city_override()
-    L.append(f"{ok} Mode : {'Road Trip (maintien 1-3/sem)' if cm == 'roadtrip' else 'Prépa course'}" + (f" · cible semaine {'repos (0)' if ct == 0 else f'{ct}/sem' if ct else '1-3 auto'}" if cm == "roadtrip" else "") + (f" · ville météo {_esc(cc)}" if cc else ""))
+    loc = get_location_override()
+    cc = (loc["label"] if loc else None) or get_city_override()
+    L.append(f"{ok} Mode : {'Road Trip (maintien 1-3/sem)' if cm == 'roadtrip' else 'Prépa course'}" + (f" · cible semaine {'repos (0)' if ct == 0 else f'{ct}/sem' if ct else '1-3 auto'}" if cm == "roadtrip" else "") + (f" · lieu météo {_esc(cc)}" if cc else ""))
     L.append(f"{ok if TG_USER else ko} Telegram : utilisateur autorisé {'défini' if TG_USER else 'ABSENT'}")
     return "\n".join(L)
 
@@ -4365,7 +4710,7 @@ HELP_TEXT = (
     "• <b>Planifier :</b> « planifie un footing demain 18h », « adapte ma séance de ce soir en footing 40 min », « décale ma séance à jeudi », « annule la séance de samedi », « annule la dernière suppression »\n"
     "• <b>T'aider au quotidien :</b> « il fera quoi dans 1 h ? », « je suis malade jusqu'à vendredi », « recommence le bilan matinal »\n"
     "• <b>Discuter :</b> raconte-moi tes sensations, ton matériel, ta semaine : je retiens ce qui compte\n\n"
-    "• <b>Mode Road Trip :</b> /mode roadtrip (maintien 1-3 séances/sem), /seance ou /run (séance adaptée + bouton planifier), /ville Esperance (météo du spot actuel), /mode prepa (retour prépa)\n\n"
+    "• <b>Mode Road Trip :</b> /mode roadtrip (maintien 1-3 séances/sem), /run ou /seance (séance adaptée + boutons montre), /run 25 (séance express 25 min), /ville Esperance ou partage ta <b>position GPS</b> (météo + fuseau auto), /mode prepa (retour prépa)\n\n"
     "<b>Commandes :</b> /mode, /seance (/run), /ville, /etat (autotest complet), /cout (dépense des 7 derniers jours), /memoire (ce que j'ai retenu) et /oublie (corriger), /sauvegarde (copie de ma mémoire dans cette conversation), /aide\n\n"
     "<b>Réglages (variables Railway) :</b> COACH_MODE, ROADTRIP_MIDWEEK_HOUR, GEMINI_MODEL, GEMINI_MODEL_ANALYSIS, GOAL_DATE, GOAL_TEXT, ATHLETE_NAME, COACH_TONE, THINKING_CHAT, DAILY_BUDGET_USD, REMINDER_LEAD_MIN, FOLLOWUP_HOUR, SUIVI_HOUR, DB_PATH")
 
@@ -4410,11 +4755,50 @@ async def on_error(update, context: ContextTypes.DEFAULT_TYPE):
 AUTO_SUFFIX = "\n(Message automatique : n'appelle aucun outil, propose seulement.)"
 
 
-def _push(header, ans, tag):
+DEBRIEF_FEEL_BUTTONS = [[("🟢 Frais", "feel|5"), ("🟡 Correct", "feel|3"), ("🟠 Lourd", "feel|2"), ("🔴 Gêne", "feel|pain")]]
+BILAN_RT_BUTTONS = [[("📆 1/sem", "rt_nwk|1"), ("📆 2/sem", "rt_nwk|2"), ("📆 3/sem", "rt_nwk|3")], [("🛌 Semaine off", "rt_nwk|0")]]
+
+
+def _send_tg(cid, text, buttons=None):
+    if not buttons:
+        tg_send(cid, text)
+        return
+    try:
+        tg_send(cid, text, buttons)
+    except TypeError:
+        tg_send(cid, text)
+
+
+def _push(header, ans, tag, buttons=None):
     text = finalize_reply(ans, save=False)
     if text:
         save_chat_msg("coach", f"[{tag}] {text}")
-        tg_send(TG_USER, f"{header}\n\n{text}")
+        _send_tg(TG_USER, f"{header}\n\n{text}", buttons)
+
+
+def _pretty_workout_desc(desc: str) -> str:
+    raw = (desc or "").strip()
+    if not raw:
+        return ""
+    if not _is_structured_desc(raw):
+        return re.sub(r"\s*\n+\s*", " | ", raw)
+    parts, rep = [], ""
+    for line in raw.splitlines():
+        s = line.strip()
+        if not s:
+            rep = ""
+            continue
+        if s.startswith("- "):
+            item = s[2:].strip()
+            if rep:
+                parts.append(f"{rep} {item}")
+                rep = ""
+            else:
+                parts.append(item)
+        else:
+            mrep = re.search(r"\b(\d+x)\b", s, re.I)
+            rep = (mrep.group(1) + " :") if mrep else ""
+    return " | ".join(parts)
 
 
 def usual_train_hour(recent, today=None):
@@ -4431,7 +4815,7 @@ def _esc(x):
 
 def build_reminder(e, start, weather, mins):
     lines = [f"⏰ <b>Séance à {start:%H:%M} : {_esc(e.get('nom') or 'Séance')}</b> (dans environ {int(round(mins / 5) * 5)} min)"]
-    desc = re.sub(r"\s*\n+\s*", " | ", (e.get("desc") or "").strip())
+    desc = _pretty_workout_desc(e.get("desc") or "")
     if desc:
         lines.append(_esc(desc[:220]))
     rows = weather_window(weather, start)
@@ -4467,8 +4851,9 @@ def _push_plain(text, tag, buttons=None):
 
 def build_eve(e, start, weather):
     nom = e.get("nom") or "Séance"
-    desc = re.sub(r"\s*\n+\s*", " | ", (e.get("desc") or "").strip())
-    hard = bool(re.search(r"seuil|fraction|vma|\d+\s*x\s*\d|tempo|allure sp[ée]cifique", f"{nom} {desc}", re.I))
+    raw_desc = (e.get("desc") or "").strip()
+    desc = _pretty_workout_desc(raw_desc)
+    hard = bool(re.search(r"seuil|fraction|vma|\d+\s*x\s*\d|tempo|fartlek|allure sp[ée]cifique|\bZ[45]\s*HR\b|\bZ3-Z[45]\s*HR\b", f"{nom} {raw_desc}", re.I))
     lines = [f"🌙 <b>Demain à {start:%H:%M} : {_esc(nom)}</b>"]
     if desc:
         lines.append(_esc(desc[:220]))
@@ -4675,7 +5060,7 @@ def bg_tick():
         try:
             msg = f"Débrief séance terminée : {json.dumps(a, ensure_ascii=False)}{AUTO_SUFFIX}"
             ans = generate_ai(make_prompt(prof, weather, well, acts, evts, msg, series=a), allow_tools=False, level=THINKING_DEEP)
-            _push("🏁 <b>Nouvelle séance détectée !</b>", ans, "Débrief auto")
+            _push("🏁 <b>Nouvelle séance détectée !</b>", ans, "Débrief auto", DEBRIEF_FEEL_BUTTONS)
             ack_alert(well, ans, acts)
             ack_followups(ans)
         except Exception as e:
@@ -4683,8 +5068,9 @@ def bg_tick():
             logging.warning(f"Débrief différé ({act_id}) : {e}")
             break
 
-    # 2. Brief réveil (nuit synchronisée)
-    if (well and well[0].get("d") and well[0].get("sleep_h")
+    # 2. Brief réveil (nuit synchronisée ; en pause pendant une Semaine off en mode Road Trip)
+    week_off = get_coach_mode() == "roadtrip" and get_week_target(today) == 0
+    if (not week_off and well and well[0].get("d") and well[0].get("sleep_h")
             and not is_seen("seen_well", str(well[0]["d"])) and claim("seen_well", str(well[0]["d"]))):
         try:
             msg = f"Brief réveil : {json.dumps(well[0], ensure_ascii=False)}{AUTO_SUFFIX}"
@@ -4713,7 +5099,7 @@ def bg_tick():
                            "charge, fatigue, adhérence au plan ; section OBJECTIF détaillée ; les 3 séances clés de la semaine à venir "
                            "dans l'enveloppe de charge." + AUTO_SUFFIX)
                 ans = generate_ai(make_prompt(prof, weather, well, acts, evts, msg, series=False), allow_tools=False, level=THINKING_DEEP)
-                _push("📊 <b>Bilan hebdomadaire du Coach</b>", ans, "Bilan Hebdo")
+                _push("📊 <b>Bilan hebdomadaire du Coach</b>", ans, "Bilan Hebdo", BILAN_RT_BUTTONS if get_coach_mode() == "roadtrip" else None)
                 ack_alert(well, ans, acts)
                 ack_followups(ans)
             except Exception as e:
@@ -4755,20 +5141,40 @@ def bg_loop():
 # --------------------------------------------------------------------------
 # DEMARRAGE
 # --------------------------------------------------------------------------
+BOT_COMMANDS = [
+    ("run", "Séance adaptée Road Trip (ou /run 25 express)"),
+    ("mode", "Basculer Road Trip / Prépa ou voir le mode"),
+    ("ville", "Changer la ville météo et le fuseau"),
+    ("etat", "Autotest complet du bot"),
+    ("memoire", "Voir ce que le coach a retenu"),
+    ("oublie", "Supprimer une note ou un suivi"),
+    ("cout", "Consommation Gemini des 7 derniers jours"),
+    ("sauvegarde", "Sauvegarder la mémoire dans Telegram"),
+    ("aide", "Liste des commandes et exemples"),
+]
+
+
 def apply_timezone():
-    """Aligne l'horloge du serveur sur ton fuseau (TZ_NAME, sinon celui du profil Intervals)."""
-    tz_name = os.environ.get("TZ_NAME", "").strip() or (fetch_profile().get("timezone") or "")
+    """Aligne l'horloge du serveur sur le fuseau du spot road trip, sinon TZ_NAME, sinon profil Intervals."""
+    saved_tz = ""
+    try:
+        if get_city_override() or get_location_override():
+            saved_tz = (kv_get("coach_tz") or "").strip()
+    except Exception:
+        saved_tz = ""
+    tz_name = saved_tz or os.environ.get("TZ_NAME", "").strip() or (fetch_profile().get("timezone") or "")
     if not tz_name:
         logging.warning("Fuseau inconnu : les dates suivent l'horloge du serveur. Définis TZ_NAME (ex: Europe/Paris).")
         return
+    if not set_timezone_name(tz_name, persist=False):
+        logging.warning(f"Fuseau '{tz_name}' non appliqué. Installe 'tzdata' si besoin.")
+
+
+async def _post_init(application):
     try:
-        ZoneInfo(tz_name)
-        os.environ["TZ"] = tz_name
-        if hasattr(time, "tzset"):
-            time.tzset()
-        logging.info(f"Fuseau appliqué : {tz_name} (il est {datetime.datetime.now():%Y-%m-%d %H:%M})")
+        await application.bot.set_my_commands([BotCommand(c, d) for c, d in BOT_COMMANDS])
     except Exception as err:
-        logging.warning(f"Fuseau '{tz_name}' non appliqué ({err}). Installe 'tzdata' si besoin.")
+        logging.warning(f"Menu des commandes Telegram non mis à jour : {err}")
 
 
 def check_config():
@@ -4791,10 +5197,11 @@ if __name__ == "__main__":
     ana_info = f", analyse course : {MODEL_ANALYSIS}" if MODEL_ANALYSIS != MODEL_NAME else ""
     logging.info(f"Bot Coach Running démarré (modèle : {MODEL_NAME}{ana_info})")
     threading.Thread(target=bg_loop, daemon=True).start()
-    app = ApplicationBuilder().token(TG_TOKEN).build()
+    app = ApplicationBuilder().token(TG_TOKEN).post_init(_post_init).build()
     app.add_handler(MessageHandler(filters.TEXT & (~filters.COMMAND), handle_text))
     app.add_handler(MessageHandler(filters.VOICE | filters.AUDIO, handle_voice))
     app.add_handler(MessageHandler(filters.PHOTO, handle_photo))
+    app.add_handler(MessageHandler(filters.LOCATION, handle_location))
     app.add_handler(CommandHandler("cout", handle_cost))
     app.add_handler(CommandHandler("etat", handle_etat))
     app.add_handler(CommandHandler("aide", handle_aide))

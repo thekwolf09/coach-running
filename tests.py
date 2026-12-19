@@ -1966,6 +1966,197 @@ assert sent and "séance(s) structurée(s)" in sent[-1][0] and len(wk_planned) >
 assert "/mode" in m.HELP_TEXT and "/seance" in m.HELP_TEXT and "/ville" in m.HELP_TEXT
 print("TEST21 PASSED")
 """),
+    ('22_roadtrip_pro', '22_roadtrip_pro : fuseau auto, filtre pays/GPS, créneaux futurs, parse montre, express 25m, boutons bilan/débrief, silence off', r"""import sys, importlib.util, os, re, datetime, json, tempfile, asyncio, types as _t
+from unittest.mock import MagicMock, AsyncMock
+for name in ["google", "google.genai", "google.genai.types", "telegram", "telegram.constants", "telegram.ext"]:
+    sys.modules[name] = MagicMock()
+_err = _t.ModuleType("telegram.error"); _err.Conflict = type("Conflict", (Exception,), {}); sys.modules["telegram.error"] = _err
+os.environ.update(INTERVALS_API_KEY="k", GEMINI_API_KEY="g", TELEGRAM_BOT_TOKEN="t", TELEGRAM_USER_ID="1")
+os.chdir(tempfile.mkdtemp())
+spec = importlib.util.spec_from_file_location("main", os.environ["MAIN_PY"])
+m = importlib.util.module_from_spec(spec); spec.loader.exec_module(m); m.init_db(); m.time.sleep = lambda *_: None
+
+today = datetime.date.today(); iso = today.isoformat()
+D = lambda a: (today - datetime.timedelta(days=a)).isoformat()
+F = lambda a: (today + datetime.timedelta(days=a)).isoformat()
+
+# --- 1. Filtre pays (Albany AU vs Albany US), GPS direct et changement de fuseau horaire dynamique
+class Resp:
+    def __init__(s, c=200, d=None): s.status_code, s._d, s.text = c, d, ""
+    def json(s): return s._d
+
+forecast_wa = {
+    "timezone": "Australia/Perth",
+    "current": {"time": f"{iso}T10:15", "temperature_2m": 26.0, "apparent_temperature": 25.0, "wind_speed_10m": 14.0, "precipitation": 0.0},
+    "daily": {"time": [iso, F(1), F(2)], "temperature_2m_max": [29, 28, 27], "temperature_2m_min": [16, 15, 15], "precipitation_probability_max": [5, 10, 5]},
+    "hourly": {
+        "time": [f"{iso}T{h:02d}:00" for h in range(24)] + [f"{F(1)}T{h:02d}:00" for h in range(24)],
+        "temperature_2m": [18 + (h % 12) for h in range(48)],
+        "apparent_temperature": [17 + (h % 12) for h in range(48)],
+        "precipitation_probability": [5] * 48,
+        "precipitation": [0.0] * 48,
+        "wind_speed_10m": [12] * 48,
+    },
+}
+geo_calls, fc_calls = [], []
+class FakeGeo:
+    def get(s, url, **k):
+        if "geocoding" in url:
+            geo_calls.append(k["params"])
+            return Resp(200, {"results": [
+                {"name": "Albany", "country_code": "US", "latitude": 42.65, "longitude": -73.75, "timezone": "America/New_York"},
+                {"name": "Albany", "country_code": "AU", "latitude": -35.02, "longitude": 117.88, "timezone": "Australia/Perth"},
+            ]})
+        if "open-meteo" in url:
+            fc_calls.append(k["params"])
+            return Resp(200, forecast_wa)
+        return Resp(200, {"country": "Australia", "timezone": "Australia/Adelaide"})
+m.requests = FakeGeo()
+w_au = m.fetch_weather("Albany", country_code="Australia")
+assert w_au["pays"] == "AU" and w_au["timezone"] == "Australia/Perth" and abs(fc_calls[-1]["latitude"] - (-35.02)) < 0.01, (w_au, fc_calls[-1])
+# Syntaxe explicite "Albany, US"
+w_us = m.fetch_weather("Albany, US", country_code="Australia")
+assert w_us["pays"] == "US" and abs(fc_calls[-1]["latitude"] - 42.65) < 0.01
+
+# /ville Albany -> aligne le fuseau sur Australia/Perth automatiquement
+sent = []; m.tg_send = lambda cid, text, buttons=None: sent.append((text, buttons))
+def mk_upd(uid=1, args=None):
+    u = MagicMock(); u.effective_user.id = uid; u.effective_chat.id = 42
+    cx = MagicMock(); cx.args = args or []
+    return u, cx
+asyncio.run(m.handle_ville(*mk_upd(1, ["Albany"])))
+assert os.environ.get("TZ") == "Australia/Perth" and m.kv_get("coach_tz") == "Australia/Perth"
+assert "Australia/Perth" in sent[-1][0] and "(AU)" in sent[-1][0], sent[-1][0]
+
+# Partage de position GPS Telegram -> enregistre coords + météo directe sans géocodage + fuseau
+n_geo = len(geo_calls); sent.clear()
+u_loc = MagicMock(); u_loc.effective_user.id = 1; u_loc.effective_chat.id = 42
+u_loc.message.location.latitude = -33.86; u_loc.message.location.longitude = 121.89
+asyncio.run(m.handle_location(u_loc, MagicMock()))
+assert len(geo_calls) == n_geo and m.get_location_override()["lat"] == -33.86 and m.get_city_override() is None
+assert "Position GPS enregistrée" in sent[-1][0] and sent[-1][1]
+
+# /ville reset -> nettoie GPS + coach_tz et revient au profil Intervals (Adelaide)
+sent.clear(); asyncio.run(m.handle_ville(*mk_upd(1, ["reset"])))
+assert m.get_location_override() is None and m.kv_get("coach_tz") == "" and os.environ.get("TZ") == "Australia/Adelaide"
+
+# --- 2. Ne jamais planifier aujourd'hui à une heure déjà passée
+today = datetime.date.today(); iso = today.isoformat()
+D = lambda a: (today - datetime.timedelta(days=a)).isoformat()
+F = lambda a: (today + datetime.timedelta(days=a)).isoformat()
+w_hot = {
+    "ville": "Albany", "timezone": "Australia/Perth",
+    "maintenant": {"temp_c": 26.0, "ressenti_c": 25.0, "vent_kmh": 14.0, "pluie_mm": 0.0},
+    "previsions_3j": [{"date": iso, "tmax_c": 29, "tmin_c": 16, "proba_pluie_pct": 5}],
+    "creneaux_favorables_24h": ["auj 18h (ressenti 20°C, pluie 5 %, vent 12 km/h)"],
+    "horaire": [{"t": f"{iso}T{h:02d}:00", "h": f"auj {h:02d}h", "temp_c": 18 + (h % 12), "ress_c": 17 + (h % 12), "pluie_pct": 5, "pluie_mm": 0.0, "vent_kmh": 12} for h in range(24)],
+}
+prof = {"lthr": 172}
+good_well = [{"d": D(i), "hrv": 82.0, "hrv_base": 78.0, "sleep_h": 7.8, "rhr": 45, "atl": 30.0, "ctl": 32.0} for i in range(35)]
+acts_r = {"brut_recent": [{"id": "a1", "d": D(3), "type": "Run", "nom": "Footing", "km": 7.0, "min": 42.0, "hr": 140, "load": 40}]}
+# Chaleur >= 25°C -> suggested_hour = 07:30 ; à 10:30, today_hour doit basculer dans le futur (jamais 07:30)
+now_1030 = datetime.datetime.combine(today, datetime.time(10, 30))
+rt_am = m.roadtrip_assessment(prof, good_well, acts_r, [], weather=w_hot, today=today, now=now_1030)
+assert rt_am["suggested_hour"] == "07:30" and rt_am["can_plan_today"] is True and rt_am["today_hour"] != "07:30" and int(rt_am["today_hour"][:2]) >= 11, rt_am
+# À 19:30 -> trop tard pour planifier aujourd'hui : bouton "Planifier auj." masqué !
+now_1930 = datetime.datetime.combine(today, datetime.time(19, 30))
+rt_pm = m.roadtrip_assessment(prof, good_well, acts_r, [], weather=w_hot, today=today, now=now_1930)
+assert rt_pm["can_plan_today"] is False
+card_pm, btns_pm = m.format_roadtrip_card(prof, w_hot, good_well, acts_r, [], today=today, now=now_1930)
+assert not any(b[1].startswith("rt_p0|") for row in btns_pm for b in row) and any(b[1].startswith("rt_p1|") for row in btns_pm for b in row)
+
+# --- 3. Vérification du parsing Workout Builder (workout_doc) + anti-doublon Road Trip sur le même jour
+class CalWatch:
+    def __init__(s): s.events = []; s.parsed = True; s.puts = 0; s.posts = 0
+    def get(s, url, **k):
+        p = k["params"]; return Resp(200, [e for e in s.events if p["oldest"] <= e["start_date_local"][:10] <= p["newest"]])
+    def post(s, url, **k):
+        s.posts += 1; e = dict(k["json"]); e["id"] = 100 + s.posts; s.events.append(e)
+        ret = dict(e, workout_doc={"steps": [{"duration": 600}, {"duration": 900}]} if s.parsed else None)
+        return Resp(200, ret)
+    def put(s, url, **k):
+        s.puts += 1; eid = int(url.rsplit("/", 1)[1])
+        for e in s.events:
+            if e["id"] == eid: e.update(k["json"])
+        return Resp(200, {"id": eid, "workout_doc": {"steps": [{"duration": 600}]}})
+
+cw = CalWatch(); m.requests = cw
+res_ok = m.planifier_seance(F(1), "Assurance Vie - Combo Maintien (Road Trip)", m._rt_workout_doc("ASSURANCE_VIE"), "07:30")
+assert "⌚ Étapes montre validées (2 bloc(s))." in res_ok, res_ok
+# Remplacement automatique sans empiler si on reclique Road Trip pour le même jour
+res_rep = m._plan_or_replace_roadtrip(F(1), "Qualite Seuil 3x5m (Road Trip)", m._rt_workout_doc("QUALITE_SEUIL"), "07:30")
+assert len(cw.events) == 1 and cw.puts == 1 and "mise à jour" in res_rep and "⌚ Étapes montre validées" in res_rep, (cw.events, res_rep)
+# Alerte si Intervals renvoie workout_doc=None (échec du parseur)
+cw.parsed = False
+res_bad = m.planifier_seance(F(2), "Test Bad", "- Footing 20m Z2 HR", "07:30")
+assert "n'a pas découpé d'étapes montre" in res_bad, res_bad
+
+# --- 4. Format Express 25 min (/run 25 et bouton rt_exp)
+m.get_all_data = lambda: (prof, w_hot, good_well, acts_r, [])
+m.set_coach_mode("roadtrip"); sent.clear()
+asyncio.run(m.handle_seance(*mk_upd(1, ["25"])))
+assert "Séance Express 25 min" in sent[-1][0] and "Main set 6x" in sent[-1][0], sent[-1][0]
+# Si une qualité a déjà été faite sur 7 j -> Express passe automatiquement en Facile Z2
+acts_q = {"brut_recent": [{"id": "q1", "d": D(2), "type": "Run", "nom": "Seuil", "km": 8.0, "min": 40.0, "hr": 168, "load": 65}]}
+card_ef, _ = m.format_express_card(prof, w_hot, good_well, acts_q, [], today=today)
+assert "Footing facile Z2" in card_ef and "17m Z2 HR" in card_ef, card_ef
+
+# --- 5. Rappels propres sur descriptions Workout Builder + détection Z4 HR en veille
+ev_str = {"d": F(1), "h": "07:30", "nom": "Seance (Road Trip)", "desc": m._rt_workout_doc("QUALITE_SEUIL"), "type": "Run"}
+eve_msg = m.build_eve(ev_str, datetime.datetime.combine(today + datetime.timedelta(days=1), datetime.time(7, 30)), w_hot)
+assert "Warmup" not in eve_msg and "3x : Tempo seuil controle 5m Z4 HR" in eve_msg and "Séance exigeante" in eve_msg, eve_msg
+
+# --- 6. Alignement tableau de bord en Road Trip (ni ADHÉRENCE ni PRÉPA)
+m.set_coach_mode("roadtrip")
+evts_old = [{"d": D(5), "nom": "S3 E1", "type": "Run"}, {"d": iso, "nom": "S4 E1", "type": "Run"}]
+dash_rt = "\n".join(m.dashboard_lines(prof, good_well, acts_r, evts_old))
+assert "MODE ROAD TRIP" in dash_rt and "ADHÉRENCE AU PLAN" not in dash_rt and "PRÉPA :" not in dash_rt, dash_rt
+
+# --- 7. Boutons 1-clic sur débrief (feel|*) et bilan dimanche (rt_nwk|*), plus silence Semaine off
+def press(data):
+    q = MagicMock(); q.data = data; q.from_user.id = 1; q.message.chat_id = 42; q.answer = AsyncMock(); q.edit_message_reply_markup = AsyncMock()
+    u = MagicMock(); u.callback_query = q
+    asyncio.run(m.handle_callback(u, MagicMock()))
+
+m.generate_ai = lambda *a, **k: (_ for _ in ()).throw(AssertionError("Gemini ne doit pas être appelé"))
+m.db_exec("DELETE FROM feel_log"); sent.clear()
+press("feel|pain")
+assert m.recent_pain() == ("gêne post-séance", 5) and "gêne signalée" in sent[-1][0]
+m.db_exec("DELETE FROM feel_log"); sent.clear()
+press("feel|5")
+assert m.db_exec("SELECT jambes, energie, humeur FROM feel_log", fetch=True) == [(5, 5, 5)] and "jambes fraîches" in sent[-1][0]
+
+# Semaine off -> silence sur le brief réveil automatique dans bg_tick
+sent.clear(); m.set_coach_mode("roadtrip"); m.set_week_target("0", today=today)
+m.db_exec("DELETE FROM seen_well"); m.mark_seen("seen_acts", "a1")
+_iso = datetime.datetime.now().isocalendar(); m.mark_seen("seen_reports", f"bilan_{_iso[0]}_{_iso[1]}")
+m.generate_ai = lambda *a, **k: "Brief"
+m.bg_tick()
+assert not any("Réveil détecté" in s[0] for s in sent), sent
+
+# Bouton bilan rt_nwk|0 -> met la semaine prochaine en off
+next_mon = m._monday(today) + datetime.timedelta(days=7)
+sent.clear(); press("rt_nwk|0")
+assert m.get_week_target(next_mon) == 0 and "Semaine off" in sent[-1][0]
+
+# Menu natif des commandes Telegram + réaction sur vocal
+assert len(m.BOT_COMMANDS) >= 8 and any(c[0] == "run" for c in m.BOT_COMMANDS)
+bot_mock = MagicMock(); bot_mock.set_my_commands = AsyncMock()
+app_mock = MagicMock(); app_mock.bot = bot_mock
+asyncio.run(m._post_init(app_mock)); assert bot_mock.set_my_commands.await_count == 1
+
+reacted = []
+m.tg_react = lambda cid, mid, em: reacted.append(em)
+m.generate_ai = lambda *a, **k: "[TRANSCRIPTION] Super sortie\n[REACTION] 🔥\nBravo !"
+uv = MagicMock(); uv.effective_user.id = 1; uv.effective_chat.id = 42; uv.message.message_id = 77
+uv.message.voice.file_id = "F"; uv.message.voice.mime_type = "audio/ogg"
+fv = MagicMock(); fv.download_to_memory = AsyncMock()
+cxv = MagicMock(); cxv.bot.send_chat_action = AsyncMock(); cxv.bot.get_file = AsyncMock(return_value=fv)
+asyncio.run(m.handle_voice(uv, cxv))
+assert reacted == ["🔥"], reacted
+
+print("TEST22 PASSED")
+"""),
 ]
 
 OK_MARKERS = ("PASSED", "PART 2 OK", "ALL TESTS")
